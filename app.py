@@ -12,6 +12,7 @@ load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 MODEL = "gemini-3.5-flash-lite"
 TOTAL_QUESTIONS = 5
+FOLLOWUP_BELOW = 7
 
 init_db()
 
@@ -21,7 +22,15 @@ def ask_ai(prompt):
     return response.text
 
 
-def get_question(role, difficulty, asked, resume_text=""):
+def get_question(role, difficulty, asked, resume_text="", last=None):
+    if last is not None and last["score"] < FOLLOWUP_BELOW and not last["is_followup"]:
+        prompt = f"""You are interviewing a college fresher for a {role} position.
+Previous question: {last['question']}
+Candidate's answer: {last['answer']}
+The answer was weak or incomplete. Ask ONE short follow-up question that
+checks the part they missed. Give only the question."""
+        return ask_ai(prompt), True
+
     previous = "\n".join(asked) if asked else "None"
     resume_part = ""
     if resume_text:
@@ -36,7 +45,7 @@ def get_question(role, difficulty, asked, resume_text=""):
         f"{resume_part}"
         "Give only the question."
     )
-    return ask_ai(prompt)
+    return ask_ai(prompt), False
 
 
 def evaluate(role, question, answer):
@@ -131,6 +140,7 @@ if "stage" not in st.session_state:
     st.session_state.stage = "setup"
     st.session_state.history = []
     st.session_state.current_q = ""
+    st.session_state.is_followup = False
     st.session_state.resume_text = ""
     st.session_state.saved = False
 
@@ -161,7 +171,9 @@ if stage == "setup":
         st.session_state.saved = False
         st.session_state.pop("summary", None)
         with st.spinner("Preparing your first question..."):
-            st.session_state.current_q = get_question(role, difficulty, [], resume_text)
+            question, is_followup = get_question(role, difficulty, [], resume_text)
+        st.session_state.current_q = question
+        st.session_state.is_followup = is_followup
         st.session_state.stage = "answering"
         st.rerun()
     show_progress()
@@ -170,6 +182,8 @@ elif stage == "answering":
     n = len(history) + 1
     st.progress((n - 1) / TOTAL_QUESTIONS)
     st.subheader(f"Question {n} of {TOTAL_QUESTIONS}")
+    if st.session_state.is_followup:
+        st.caption("Follow-up based on your previous answer")
     st.info(st.session_state.current_q)
     answer = st.text_area("Your answer", height=150, key=f"answer_{n}")
     if st.button("Submit answer"):
@@ -183,6 +197,7 @@ elif stage == "answering":
                 "answer": answer,
                 "score": extract_score(feedback),
                 "feedback": feedback,
+                "is_followup": st.session_state.is_followup,
             })
             st.session_state.stage = "feedback"
             st.rerun()
@@ -191,6 +206,8 @@ elif stage == "feedback":
     last = history[-1]
     st.progress(len(history) / TOTAL_QUESTIONS)
     st.subheader(f"Question {len(history)} of {TOTAL_QUESTIONS}")
+    if last["is_followup"]:
+        st.caption("Follow-up question")
     st.info(last["question"])
     st.write("**Your answer:**", last["answer"])
     st.metric("Score", f"{last['score']}/10")
@@ -199,12 +216,15 @@ elif stage == "feedback":
         if st.button("Next question"):
             asked = [h["question"] for h in history]
             with st.spinner("Preparing the next question..."):
-                st.session_state.current_q = get_question(
+                question, is_followup = get_question(
                     st.session_state.role,
                     st.session_state.difficulty,
                     asked,
                     st.session_state.resume_text,
+                    last,
                 )
+            st.session_state.current_q = question
+            st.session_state.is_followup = is_followup
             st.session_state.stage = "answering"
             st.rerun()
     else:
@@ -237,7 +257,8 @@ elif stage == "report":
         st.success("Interview saved to your history.")
 
     for i, item in enumerate(history, 1):
-        with st.expander(f"Question {i}: {item['score']}/10"):
+        tag = " (follow-up)" if item["is_followup"] else ""
+        with st.expander(f"Question {i}{tag}: {item['score']}/10"):
             st.write("**Question:**", item["question"])
             st.write("**Your answer:**", item["answer"])
             st.write(item["feedback"])
