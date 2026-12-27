@@ -1,13 +1,19 @@
 import os
 import re
+import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
+from pypdf import PdfReader
+
+from database import init_db, save_interview, get_all_interviews
 
 load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 MODEL = "gemini-3.5-flash-lite"
 TOTAL_QUESTIONS = 5
+
+init_db()
 
 
 def ask_ai(prompt):
@@ -15,12 +21,19 @@ def ask_ai(prompt):
     return response.text
 
 
-def get_question(role, difficulty, asked):
+def get_question(role, difficulty, asked, resume_text=""):
     previous = "\n".join(asked) if asked else "None"
+    resume_part = ""
+    if resume_text:
+        resume_part = (
+            "Base the question on the skills, projects or experience in this resume:\n"
+            f"{resume_text[:3000]}\n"
+        )
     prompt = (
         f"Ask me one {difficulty} interview question for a {role} position. "
         "The candidate is a college fresher. "
         f"Do not repeat or closely resemble these earlier questions:\n{previous}\n"
+        f"{resume_part}"
         "Give only the question."
     )
     return ask_ai(prompt)
@@ -46,6 +59,11 @@ def extract_score(text):
     return 0.0
 
 
+def read_resume(uploaded_file):
+    reader = PdfReader(uploaded_file)
+    return "\n".join((page.extract_text() or "") for page in reader.pages)
+
+
 def make_summary(role, history):
     details = ""
     for i, item in enumerate(history, 1):
@@ -60,10 +78,26 @@ Weak areas:
     return ask_ai(prompt)
 
 
+def show_progress():
+    rows = get_all_interviews()
+    if not rows:
+        return
+    st.divider()
+    st.subheader("Your progress")
+    df = pd.DataFrame(rows, columns=["ID", "Date", "Role", "Difficulty", "Average score"])
+    col1, col2 = st.columns(2)
+    col1.metric("Interviews taken", len(df))
+    col2.metric("Best average score", f"{df['Average score'].max():.1f}/10")
+    st.line_chart(df.set_index("Date")["Average score"])
+    st.dataframe(df.drop(columns=["ID"]), use_container_width=True, hide_index=True)
+
+
 if "stage" not in st.session_state:
     st.session_state.stage = "setup"
     st.session_state.history = []
     st.session_state.current_q = ""
+    st.session_state.resume_text = ""
+    st.session_state.saved = False
 
 st.title("AI Interview Practice Bot")
 stage = st.session_state.stage
@@ -72,15 +106,24 @@ history = st.session_state.history
 if stage == "setup":
     role = st.selectbox("Choose a role", ["Python Developer", "Data Analyst", "HR Round"])
     difficulty = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"])
+    uploaded = st.file_uploader("Upload your resume (optional, PDF)", type="pdf")
     if st.button("Start interview"):
+        resume_text = ""
+        if uploaded is not None:
+            resume_text = read_resume(uploaded)
+            if resume_text.strip() == "":
+                st.warning("Could not read text from this PDF. Continuing without a resume.")
+        st.session_state.resume_text = resume_text
         st.session_state.role = role
         st.session_state.difficulty = difficulty
         st.session_state.history = []
+        st.session_state.saved = False
         st.session_state.pop("summary", None)
         with st.spinner("Preparing your first question..."):
-            st.session_state.current_q = get_question(role, difficulty, [])
+            st.session_state.current_q = get_question(role, difficulty, [], resume_text)
         st.session_state.stage = "answering"
         st.rerun()
+    show_progress()
 
 elif stage == "answering":
     n = len(history) + 1
@@ -116,7 +159,10 @@ elif stage == "feedback":
             asked = [h["question"] for h in history]
             with st.spinner("Preparing the next question..."):
                 st.session_state.current_q = get_question(
-                    st.session_state.role, st.session_state.difficulty, asked
+                    st.session_state.role,
+                    st.session_state.difficulty,
+                    asked,
+                    st.session_state.resume_text,
                 )
             st.session_state.stage = "answering"
             st.rerun()
@@ -137,6 +183,17 @@ elif stage == "report":
             st.session_state.summary = make_summary(st.session_state.role, history)
     st.write(st.session_state.summary)
 
+    if not st.session_state.saved:
+        save_interview(
+            st.session_state.role,
+            st.session_state.difficulty,
+            average,
+            st.session_state.summary,
+            history,
+        )
+        st.session_state.saved = True
+        st.success("Interview saved to your history.")
+
     for i, item in enumerate(history, 1):
         with st.expander(f"Question {i}: {item['score']}/10"):
             st.write("**Question:**", item["question"])
@@ -146,5 +203,6 @@ elif stage == "report":
     if st.button("Start new interview"):
         st.session_state.stage = "setup"
         st.session_state.history = []
+        st.session_state.saved = False
         st.session_state.pop("summary", None)
         st.rerun()
