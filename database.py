@@ -1,3 +1,6 @@
+import os
+import hmac
+import hashlib
 import sqlite3
 from datetime import datetime
 
@@ -11,8 +14,17 @@ def get_connection():
 def init_db():
     conn = get_connection()
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE,
+            salt TEXT,
+            password_hash TEXT
+        )"""
+    )
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS interviews (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
             date TEXT,
             role TEXT,
             difficulty TEXT,
@@ -34,13 +46,49 @@ def init_db():
     conn.close()
 
 
-def save_interview(role, difficulty, average_score, summary, history):
+def hash_password(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100000).hex()
+
+
+def create_user(username, password):
+    salt = os.urandom(16)
+    password_hash = hash_password(password, salt)
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "INSERT INTO users (username, salt, password_hash) VALUES (?, ?, ?)",
+            (username, salt.hex(), password_hash),
+        )
+        conn.commit()
+        return cursor.lastrowid
+    except sqlite3.IntegrityError:
+        return None
+    finally:
+        conn.close()
+
+
+def verify_user(username, password):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT id, salt, password_hash FROM users WHERE username = ?", (username,)
+    ).fetchone()
+    conn.close()
+    if row is None:
+        return None
+    user_id, salt_hex, stored_hash = row
+    check = hash_password(password, bytes.fromhex(salt_hex))
+    if hmac.compare_digest(check, stored_hash):
+        return user_id
+    return None
+
+
+def save_interview(user_id, role, difficulty, average_score, summary, history):
     conn = get_connection()
     cursor = conn.cursor()
     date = datetime.now().strftime("%d %b %Y %H:%M")
     cursor.execute(
-        "INSERT INTO interviews (date, role, difficulty, average_score, summary) VALUES (?, ?, ?, ?, ?)",
-        (date, role, difficulty, average_score, summary),
+        "INSERT INTO interviews (user_id, date, role, difficulty, average_score, summary) VALUES (?, ?, ?, ?, ?, ?)",
+        (user_id, date, role, difficulty, average_score, summary),
     )
     interview_id = cursor.lastrowid
     for item in history:
@@ -53,10 +101,11 @@ def save_interview(role, difficulty, average_score, summary, history):
     return interview_id
 
 
-def get_all_interviews():
+def get_all_interviews(user_id):
     conn = get_connection()
     rows = conn.execute(
-        "SELECT id, date, role, difficulty, average_score FROM interviews ORDER BY id"
+        "SELECT id, date, role, difficulty, average_score FROM interviews WHERE user_id = ? ORDER BY id",
+        (user_id,),
     ).fetchall()
     conn.close()
     return rows

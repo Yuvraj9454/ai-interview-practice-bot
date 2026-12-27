@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 from google import genai
 from pypdf import PdfReader
 
-from database import init_db, save_interview, get_all_interviews
+from database import init_db, create_user, verify_user, save_interview, get_all_interviews
 
 load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
@@ -79,7 +79,7 @@ Weak areas:
 
 
 def show_progress():
-    rows = get_all_interviews()
+    rows = get_all_interviews(st.session_state.user_id)
     if not rows:
         return
     st.divider()
@@ -92,6 +92,41 @@ def show_progress():
     st.dataframe(df.drop(columns=["ID"]), use_container_width=True, hide_index=True)
 
 
+st.title("AI Interview Practice Bot")
+
+if "user_id" not in st.session_state:
+    login_tab, signup_tab = st.tabs(["Login", "Sign up"])
+
+    with login_tab:
+        login_user = st.text_input("Username", key="login_user")
+        login_pass = st.text_input("Password", type="password", key="login_pass")
+        if st.button("Login"):
+            user_id = verify_user(login_user.strip(), login_pass)
+            if user_id is None:
+                st.error("Wrong username or password.")
+            else:
+                st.session_state.user_id = user_id
+                st.session_state.username = login_user.strip()
+                st.rerun()
+
+    with signup_tab:
+        new_user = st.text_input("Choose a username", key="new_user")
+        new_pass = st.text_input("Choose a password", type="password", key="new_pass")
+        if st.button("Create account"):
+            if len(new_user.strip()) < 3:
+                st.warning("Username must be at least 3 characters.")
+            elif len(new_pass) < 6:
+                st.warning("Password must be at least 6 characters.")
+            else:
+                user_id = create_user(new_user.strip(), new_pass)
+                if user_id is None:
+                    st.error("That username is already taken.")
+                else:
+                    st.session_state.user_id = user_id
+                    st.session_state.username = new_user.strip()
+                    st.rerun()
+    st.stop()
+
 if "stage" not in st.session_state:
     st.session_state.stage = "setup"
     st.session_state.history = []
@@ -99,7 +134,13 @@ if "stage" not in st.session_state:
     st.session_state.resume_text = ""
     st.session_state.saved = False
 
-st.title("AI Interview Practice Bot")
+with st.sidebar:
+    st.write(f"Logged in as **{st.session_state.username}**")
+    if st.button("Logout"):
+        for key in list(st.session_state.keys()):
+            del st.session_state[key]
+        st.rerun()
+
 stage = st.session_state.stage
 history = st.session_state.history
 
@@ -185,6 +226,7 @@ elif stage == "report":
 
     if not st.session_state.saved:
         save_interview(
+            st.session_state.user_id,
             st.session_state.role,
             st.session_state.difficulty,
             average,
